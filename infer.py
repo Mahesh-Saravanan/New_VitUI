@@ -1,225 +1,194 @@
 """
-infer.py — Inference script for the ViT-DETR UI Element Detector.
+infer.py — Run trained YOLOv8l on a single image and visualise detections.
 
 Usage
 ─────
-    # Single image
     python infer.py --image path/to/screenshot.jpg \
-                    --checkpoint ./checkpoints/best_model.pth \
-                    --output ./output.jpg
+                    --checkpoint runs/detect/ui_yolov8l/weights/best.pt
 
-    # Batch directory
-    python infer.py --image_dir path/to/images/ \
-                    --checkpoint ./checkpoints/best_model.pth \
-                    --output_dir ./results/
+    # Override thresholds
+    python infer.py --image screenshot.jpg --checkpoint best.pt --conf 0.4 --iou 0.5
 
-    # Show in window instead of saving
-    python infer.py --image path/to/screenshot.jpg \
-                    --checkpoint ./checkpoints/best_model.pth \
-                    --show
+    # Save annotated image instead of / alongside showing it
+    python infer.py --image screenshot.jpg --checkpoint best.pt --save output.jpg
+
+    # Headless (CI / server)
+    python infer.py --image screenshot.jpg --checkpoint best.pt --save out.jpg --no-show
 """
 
 import argparse
-import os
-import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Optional
 
-import torch
+import matplotlib
+import matplotlib.patches as mpatches
+import matplotlib.pyplot as plt
+import numpy as np
 from PIL import Image
+from ultralytics import YOLO
 
 from config import Config
-from model import UIElementDetector
-from transforms import build_transforms
-from visualize import draw_predictions
-from utils import get_logger
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Model loading
-# ─────────────────────────────────────────────────────────────────────────────
+# ── Colour palette ────────────────────────────────────────────────────────────
 
-def load_model(checkpoint_path: str,
-               device: torch.device) -> tuple:
-    """
-    Load UIElementDetector from a saved checkpoint.
-
-    Returns (model, cfg) — cfg is restored from the checkpoint so it always
-    matches the architecture the model was trained with.
-    """
-    ckpt = torch.load(checkpoint_path, map_location=device)
-
-    # Restore config that was saved alongside weights
-    cfg = ckpt.get("cfg", Config())
-
-    model = UIElementDetector(cfg).to(device)
-    model.load_state_dict(ckpt["model"])
-    model.eval()
-    return model, cfg
+def _hsv_to_rgb(h: float, s: float, v: float):
+    if s == 0.0:
+        return v, v, v
+    i = int(h * 6.0)
+    f = h * 6.0 - i
+    p, q, t = v * (1 - s), v * (1 - s * f), v * (1 - s * (1 - f))
+    return [(v,t,p),(q,v,p),(p,v,t),(p,q,v),(t,p,v),(v,p,q)][i % 6]
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Preprocessing
-# ─────────────────────────────────────────────────────────────────────────────
-
-def preprocess(image: Image.Image, cfg: Config) -> torch.Tensor:
-    """
-    Apply the inference transform pipeline (resize + pad + normalise) to a
-    single PIL image and return a (1, 3, H, W) float32 tensor.
-    """
-    transform = build_transforms(cfg, train=False)
-    sample = {
-        "image":    image,
-        "boxes":    torch.zeros(0, 4),
-        "labels":   torch.zeros(0, dtype=torch.long),
-        "image_id": -1,
-    }
-    sample = transform(sample)
-    return sample["image"].unsqueeze(0)   # (1, 3, H, W)
+def _build_palette(n: int):
+    palette, h = [], 0.0
+    for _ in range(n):
+        h = (h + 0.618033988749895) % 1.0
+        palette.append(_hsv_to_rgb(h, 0.75, 0.92))
+    return palette
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Single-image inference
-# ─────────────────────────────────────────────────────────────────────────────
+# ── Visualiser ────────────────────────────────────────────────────────────────
 
-@torch.no_grad()
-def run_inference(
-    model:          UIElementDetector,
-    image:          Image.Image,
-    cfg:            Config,
-    device:         torch.device,
-    conf_threshold: Optional[float] = None,
-    nms_threshold:  Optional[float] = None,
-) -> Dict:
-    """
-    Run the full detection pipeline on a single PIL image.
+def visualise(
+    image_path: str,
+    result,
+    cfg: Config,
+    save_path: Optional[str] = None,
+    show: bool = True,
+) -> None:
+    palette = _build_palette(cfg.num_classes)
 
-    Returns the postprocessed detection dict (boxes, scores, class_ids, class_probs).
-    """
-    conf_threshold = conf_threshold or cfg.confidence_threshold
-    nms_threshold  = nms_threshold  or cfg.nms_iou_threshold
+    img   = np.array(Image.open(image_path).convert("RGB"))
+    H, W  = img.shape[:2]
+    ratio = H / W
 
-    tensor = preprocess(image, cfg).to(device)
+    fig_w = 10
+    fig, ax = plt.subplots(figsize=(fig_w, fig_w * ratio))
+    ax.imshow(img)
+    ax.set_axis_off()
 
-    outputs = model(tensor)
-    results = model.postprocess(
-        outputs,
-        conf_threshold=conf_threshold,
-        nms_iou_threshold=nms_threshold,
-    )
-    return results[0]   # single image → take first (and only) result
+    boxes = result.boxes
+    n_det = len(boxes) if boxes is not None else 0
+
+    if n_det:
+        # xyxy gives pixel coords already mapped back to the original image
+        coords  = boxes.xyxy.cpu().numpy()
+        confs   = boxes.conf.cpu().numpy()
+        cls_ids = boxes.cls.cpu().numpy().astype(int)
+
+        for (x1, y1, x2, y2), conf, cls_id in zip(coords, confs, cls_ids):
+            r, g, b  = palette[cls_id % len(palette)]
+            edge_col = (r, g, b)
+            fill_col = (r, g, b, 0.15)
+
+            rect = mpatches.FancyBboxPatch(
+                (x1, y1), x2 - x1, y2 - y1,
+                linewidth=1.8,
+                edgecolor=edge_col,
+                facecolor=fill_col,
+                boxstyle="square,pad=0",
+            )
+            ax.add_patch(rect)
+
+            label     = f"{cfg.class_names[cls_id]}  {conf:.2f}"
+            font_size = max(6, int(fig_w * 0.7))
+            text_y    = y1 - 3 if y1 > 14 else y2 + 3
+            va        = "bottom" if y1 > 14 else "top"
+
+            ax.text(
+                x1 + 2, text_y, label,
+                fontsize=font_size,
+                color="white",
+                va=va,
+                bbox=dict(
+                    facecolor=edge_col, alpha=0.85,
+                    boxstyle="round,pad=0.2", edgecolor="none",
+                ),
+            )
+
+    title = f"{Path(image_path).name}  —  {n_det} detection(s)"
+    ax.set_title(title, fontsize=10, pad=6)
+    plt.tight_layout(pad=0.3)
+
+    if save_path:
+        plt.savefig(save_path, dpi=150, bbox_inches="tight")
+        print(f"Saved  →  {save_path}")
+
+    if show:
+        plt.show()
+
+    plt.close(fig)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Result printing
-# ─────────────────────────────────────────────────────────────────────────────
+# ── CLI ───────────────────────────────────────────────────────────────────────
 
-def print_results(result: Dict, class_names: List[str]) -> None:
-    boxes     = result["boxes"].cpu().numpy()
-    scores    = result["scores"].cpu().numpy()
-    class_ids = result["class_ids"].cpu().numpy()
+def _print_detections(boxes, cfg: Config) -> None:
+    if boxes is None or len(boxes) == 0:
+        print("No detections above threshold.")
+        return
 
-    print(f"\nDetected {len(boxes)} UI element(s):")
-    print(f"{'#':>3}  {'Class':<22}  {'Conf':>6}  {'x1':>6} {'y1':>6} {'x2':>6} {'y2':>6}")
-    print("─" * 60)
-    for i, (box, score, cls_id) in enumerate(zip(boxes, scores, class_ids)):
-        name = class_names[int(cls_id)] if int(cls_id) < len(class_names) else str(cls_id)
-        x1, y1, x2, y2 = box
-        print(f"{i+1:>3}  {name:<22}  {score:>6.3f}  {x1:>6.4f} {y1:>6.4f} {x2:>6.4f} {y2:>6.4f}")
+    coords  = boxes.xyxy.cpu().numpy()
+    confs   = boxes.conf.cpu().numpy()
+    cls_ids = boxes.cls.cpu().numpy().astype(int)
+
+    print(f"\nDetected {len(boxes)} UI element(s):\n")
+    print(f"  {'#':>3}  {'Class':<22}  {'Conf':>5}  "
+          f"{'x1':>7} {'y1':>7} {'x2':>7} {'y2':>7}")
+    print("  " + "─" * 62)
+    for i, ((x1, y1, x2, y2), conf, cls_id) in enumerate(
+        zip(coords, confs, cls_ids), start=1
+    ):
+        name = cfg.class_names[cls_id] if cls_id < cfg.num_classes else str(cls_id)
+        print(f"  {i:>3}  {name:<22}  {conf:>5.3f}  "
+              f"{x1:>7.1f} {y1:>7.1f} {x2:>7.1f} {y2:>7.1f}")
     print()
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Main
-# ─────────────────────────────────────────────────────────────────────────────
-
 def main() -> None:
-    parser = argparse.ArgumentParser(description="ViT-DETR UI Element Detector — Inference")
-    parser.add_argument("--checkpoint", type=str, required=True,
-                        help="Path to trained checkpoint (.pth)")
-    parser.add_argument("--image", type=str, default="",
-                        help="Path to a single input image")
-    parser.add_argument("--image_dir", type=str, default="",
-                        help="Directory of images to process in batch")
-    parser.add_argument("--output", type=str, default="",
-                        help="Path to save the annotated image (single-image mode)")
-    parser.add_argument("--output_dir", type=str, default="./inference_results",
-                        help="Directory to save batch results")
-    parser.add_argument("--conf", type=float, default=None,
-                        help="Confidence threshold (overrides config)")
-    parser.add_argument("--nms", type=float, default=None,
-                        help="NMS IoU threshold (overrides config)")
-    parser.add_argument("--show", action="store_true",
-                        help="Display output image in a window")
-    parser.add_argument("--device", type=str, default="",
-                        help="Device: 'cuda' or 'cpu'  (auto-detected if empty)")
+    parser = argparse.ArgumentParser(
+        description="YOLOv8l UI Element Detector — Inference",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("--image",      required=True,        help="Input image path")
+    parser.add_argument("--checkpoint", required=True,        help="Trained weights (.pt)")
+    parser.add_argument("--conf",       type=float, default=None, help="Confidence threshold")
+    parser.add_argument("--iou",        type=float, default=None, help="NMS IoU threshold")
+    parser.add_argument("--save",       type=str,   default="",   help="Save annotated image to this path")
+    parser.add_argument("--no-show",    action="store_true",   help="Skip interactive display")
     args = parser.parse_args()
 
-    # ── Setup ────────────────────────────────────────────────────────────
-    if args.device:
-        device = torch.device(args.device)
-    else:
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    cfg  = Config()
+    conf = args.conf if args.conf is not None else cfg.conf_threshold
+    iou  = args.iou  if args.iou  is not None else cfg.iou_threshold
 
-    logger = get_logger("infer")
-    logger.info(f"Device: {device}")
+    if not Path(args.image).exists():
+        raise FileNotFoundError(f"Image not found: {args.image}")
+    if not Path(args.checkpoint).exists():
+        raise FileNotFoundError(f"Checkpoint not found: {args.checkpoint}")
 
-    # ── Load model ────────────────────────────────────────────────────────
-    logger.info(f"Loading checkpoint: {args.checkpoint}")
-    model, cfg = load_model(args.checkpoint, device)
-    logger.info(f"Model loaded. Classes: {cfg.num_classes}")
+    model  = YOLO(args.checkpoint)
+    result = model.predict(
+        source=args.image,
+        conf=conf,
+        iou=iou,
+        max_det=cfg.max_detections,
+        verbose=False,
+    )[0]
 
-    conf_threshold = args.conf or cfg.confidence_threshold
-    nms_threshold  = args.nms  or cfg.nms_iou_threshold
+    _print_detections(result.boxes, cfg)
 
-    # ── Single image ──────────────────────────────────────────────────────
-    if args.image:
-        img_path = Path(args.image)
-        logger.info(f"Processing: {img_path}")
+    if args.no_show and not args.save:
+        return
 
-        image = Image.open(img_path).convert("RGB")
-        t0    = time.time()
-        result = run_inference(model, image, cfg, device,
-                               conf_threshold, nms_threshold)
-        elapsed = time.time() - t0
-
-        logger.info(f"Inference time: {elapsed*1000:.1f} ms")
-        print_results(result, cfg.class_names)
-
-        annotated = draw_predictions(image, result, cfg.class_names, conf_threshold)
-
-        if args.output:
-            annotated.save(args.output)
-            logger.info(f"Saved → {args.output}")
-
-        if args.show:
-            annotated.show(title=str(img_path.name))
-
-    # ── Batch directory ───────────────────────────────────────────────────
-    elif args.image_dir:
-        img_dir    = Path(args.image_dir)
-        output_dir = Path(args.output_dir)
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        image_paths = sorted(img_dir.glob("*.jpg")) + sorted(img_dir.glob("*.png"))
-        logger.info(f"Batch mode: {len(image_paths)} images → {output_dir}")
-
-        for img_path in image_paths:
-            image  = Image.open(img_path).convert("RGB")
-            result = run_inference(model, image, cfg, device,
-                                   conf_threshold, nms_threshold)
-
-            n_det = result["boxes"].shape[0]
-            logger.info(f"  {img_path.name}: {n_det} element(s) detected")
-
-            annotated = draw_predictions(image, result, cfg.class_names, conf_threshold)
-            out_path  = output_dir / img_path.name
-            annotated.save(out_path)
-
-        logger.info(f"Batch complete. Results saved to {output_dir}")
-
-    else:
-        parser.error("Provide either --image or --image_dir")
+    visualise(
+        image_path=args.image,
+        result=result,
+        cfg=cfg,
+        save_path=args.save or None,
+        show=not args.no_show,
+    )
 
 
 if __name__ == "__main__":

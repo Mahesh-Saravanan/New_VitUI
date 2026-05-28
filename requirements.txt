@@ -1,30 +1,18 @@
-# ViT-DETR UI Element Detector — Python dependencies
-# Install with: pip install -r requirements.txt
-# Tested with Python 3.10
+# YOLOv8l UI Element Detector
+# Install: pip install -r requirements.txt
+# Python 3.10+
 
-# Core
-torch>=2.1.0
-torchvision>=0.16.0
-
-# Timm — used ONLY for pretrained ViT weight transfer (not for architecture)
-timm>=0.9.12
+# Core — YOLOv8 (includes torch, torchvision, numpy, opencv)
+ultralytics>=8.2.0
 
 # Image processing
 Pillow>=10.0.0
-numpy>=1.24.0
-opencv-python>=4.8.0
 
-# Scientific computing (Hungarian algorithm for matching)
-scipy>=1.11.0
-
-# Training utilities
-tensorboard>=2.14.0
-
-# Plotting / visualisation
+# Visualisation
 matplotlib>=3.7.0
+
+# Dataset config
+PyYAML>=6.0
 
 # Progress bars
 tqdm>=4.66.0
-
-# Optional: faster data loading
-# pyarrow>=14.0.0   # for parquet caching of pre-processed annotations

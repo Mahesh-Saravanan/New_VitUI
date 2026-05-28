@@ -1,355 +1,167 @@
 """
-train.py — Full training pipeline for the ViT-DETR UI Element Detector.
-
-Features
-────────
-  • Mixed-precision training (torch.cuda.amp)
-  • Gradient accumulation (effective_batch_size = batch_size × accum_steps)
-  • Gradient clipping (max_norm = cfg.clip_grad_norm)
-  • Cosine LR schedule with linear warmup
-  • Two parameter groups: backbone (lower LR) and rest (full LR)
-  • Checkpoint saving / resuming
-  • TensorBoard logging
-  • Early stopping
-  • mAP evaluation
+train.py — Train YOLOv8l on the UI element detection dataset.
 
 Usage
 ─────
+    # Fresh run (downloads yolov8l.pt automatically if not present)
     python train.py
-    python train.py --resume ./checkpoints/checkpoint_epoch_10.pth
+
+    # Resume an interrupted run
+    python train.py --resume runs/detect/ui_yolov8l/weights/last.pt
+
+Checkpoints are saved to:
+    runs/detect/ui_yolov8l/weights/best.pt   ← use this for infer.py
+    runs/detect/ui_yolov8l/weights/last.pt   ← use this to resume
+
+Label discovery
+───────────────
+Ultralytics resolves label paths by replacing 'images' with 'labels' in each
+image path. This script creates a symlink Data/labels → Data/label_yolo so
+the convention is satisfied without duplicating files.
 """
 
 import argparse
-import os
-import time
+import random
+import yaml
 from pathlib import Path
-from typing import Dict, List, Tuple
 
-import torch
-import torch.nn as nn
-from torch.optim import AdamW
-from torch.optim.lr_scheduler import LambdaLR
-from torch.utils.tensorboard import SummaryWriter
-from torch.cuda.amp import GradScaler, autocast
+from ultralytics import YOLO
 
 from config import Config
-from dataloader import build_dataloaders
-from losses import UIDetectionLoss
-from model import UIElementDetector
-from utils import (
-    AverageMeter, EarlyStopping, MAPMetric,
-    get_logger, load_checkpoint, load_pretrained_backbone,
-    save_checkpoint, set_seed, box_cxcywh_to_xyxy,
-)
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Learning-rate schedule helpers
-# ─────────────────────────────────────────────────────────────────────────────
+def _ensure_labels_symlink(cfg: Config) -> None:
+    src = Path(cfg.labels_dir).resolve()
+    dst = Path("Data/labels")
 
-def build_lr_lambda(warmup_epochs: int, total_epochs: int):
-    """
-    Linear warmup for the first `warmup_epochs`, then cosine decay to 0.
-    Returned as a multiplier function for LambdaLR.
-    """
-    import math
+    if dst.is_symlink() or dst.exists():
+        return
 
-    def lr_lambda(epoch: int) -> float:
-        if epoch < warmup_epochs:
-            return float(epoch + 1) / float(max(1, warmup_epochs))
-        progress = (epoch - warmup_epochs) / max(1, total_epochs - warmup_epochs)
-        return 0.5 * (1.0 + math.cos(math.pi * progress))
-
-    return lr_lambda
-
-
-def build_optimizer_and_scheduler(model: UIElementDetector, cfg: Config):
-    """
-    Two parameter groups:
-      • backbone  → lr = cfg.learning_rate * cfg.backbone_lr_multiplier (e.g. 1e-5)
-      • rest      → lr = cfg.learning_rate                               (e.g. 1e-4)
-    """
-    backbone_params = list(model.backbone.parameters())
-    backbone_ids    = {id(p) for p in backbone_params}
-    other_params    = [p for p in model.parameters() if id(p) not in backbone_ids]
-
-    param_groups = [
-        {"params": backbone_params, "lr": cfg.learning_rate * cfg.backbone_lr_multiplier},
-        {"params": other_params,    "lr": cfg.learning_rate},
-    ]
-
-    optimizer = AdamW(param_groups, weight_decay=cfg.weight_decay)
-
-    lr_lambda = build_lr_lambda(cfg.warmup_epochs, cfg.epochs)
-    # Apply the same schedule to both groups
-    scheduler = LambdaLR(optimizer, lr_lambda=[lr_lambda, lr_lambda])
-
-    return optimizer, scheduler
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Single training epoch
-# ─────────────────────────────────────────────────────────────────────────────
-
-def train_one_epoch(
-    model:      UIElementDetector,
-    loader,
-    criterion:  UIDetectionLoss,
-    optimizer:  torch.optim.Optimizer,
-    scaler:     GradScaler,
-    device:     torch.device,
-    cfg:        Config,
-    epoch:      int,
-    writer:     SummaryWriter,
-    logger,
-) -> Dict[str, float]:
-    model.train()
-
-    meters = {k: AverageMeter(k) for k in
-              ["loss_total", "loss_cls", "loss_bbox", "loss_giou", "loss_obj"]}
-
-    accum_steps = cfg.gradient_accumulation_steps
-    optimizer.zero_grad()
-    t0 = time.time()
-
-    for step, batch in enumerate(loader):
-        images    = batch["images"].to(device, non_blocking=True)
-        gt_boxes  = [b.to(device, non_blocking=True) for b in batch["boxes"]]
-        gt_labels = [l.to(device, non_blocking=True) for l in batch["labels"]]
-
-        with autocast(enabled=(device.type == "cuda")):
-            outputs = model(images)
-            losses  = criterion(outputs, gt_boxes, gt_labels)
-            loss    = losses["loss_total"] / accum_steps
-
-        scaler.scale(loss).backward()
-
-        # Update weights every accum_steps mini-batches
-        if (step + 1) % accum_steps == 0 or (step + 1) == len(loader):
-            scaler.unscale_(optimizer)
-            nn.utils.clip_grad_norm_(model.parameters(), cfg.clip_grad_norm)
-            scaler.step(optimizer)
-            scaler.update()
-            optimizer.zero_grad()
-
-        # Accumulate metrics (use the unscaled loss value for display)
-        B = images.shape[0]
-        for k, meter in meters.items():
-            meter.update(losses[k].item(), B)
-
-    elapsed = time.time() - t0
-    metrics = {k: m.avg for k, m in meters.items()}
-
-    # TensorBoard
-    global_step = epoch * len(loader)
-    for k, v in metrics.items():
-        writer.add_scalar(f"train/{k}", v, epoch)
-
-    lrs = [pg["lr"] for pg in optimizer.param_groups]
-    writer.add_scalar("lr/backbone", lrs[0], epoch)
-    writer.add_scalar("lr/head",     lrs[1], epoch)
-
-    logger.info(
-        f"[Train] Epoch {epoch:3d} | "
-        f"total={metrics['loss_total']:.4f}  "
-        f"cls={metrics['loss_cls']:.4f}  "
-        f"bbox={metrics['loss_bbox']:.4f}  "
-        f"giou={metrics['loss_giou']:.4f}  "
-        f"obj={metrics['loss_obj']:.4f}  "
-        f"({elapsed:.1f}s)"
-    )
-    return metrics
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Validation loop
-# ─────────────────────────────────────────────────────────────────────────────
-
-@torch.no_grad()
-def evaluate(
-    model:     UIElementDetector,
-    loader,
-    criterion: UIDetectionLoss,
-    device:    torch.device,
-    cfg:       Config,
-    epoch:     int,
-    writer:    SummaryWriter,
-    logger,
-) -> Dict[str, float]:
-    model.eval()
-
-    meters = {k: AverageMeter(k) for k in
-              ["loss_total", "loss_cls", "loss_bbox", "loss_giou", "loss_obj"]}
-    map_metric = MAPMetric(num_classes=cfg.num_classes, iou_threshold=0.5)
-
-    for batch in loader:
-        images    = batch["images"].to(device, non_blocking=True)
-        gt_boxes  = [b.to(device, non_blocking=True) for b in batch["boxes"]]
-        gt_labels = [l.to(device, non_blocking=True) for l in batch["labels"]]
-
-        with autocast(enabled=(device.type == "cuda")):
-            outputs = model(images)
-            losses  = criterion(outputs, gt_boxes, gt_labels)
-
-        B = images.shape[0]
-        for k, meter in meters.items():
-            meter.update(losses[k].item(), B)
-
-        # Decode predictions for mAP
-        results = model.postprocess(
-            outputs,
-            conf_threshold=cfg.confidence_threshold,
-            nms_iou_threshold=cfg.nms_iou_threshold,
+    if not src.exists():
+        raise FileNotFoundError(
+            f"Labels directory not found: {src}\n"
+            "Run label2yolo.py first."
         )
-        for b in range(B):
-            res = results[b]
-            if res["boxes"].numel() > 0:
-                pred_boxes_xyxy = res["boxes"].cpu()
-                pred_scores     = res["scores"].cpu()
-                pred_cls        = res["class_ids"].cpu()
-            else:
-                pred_boxes_xyxy = torch.zeros(0, 4)
-                pred_scores     = torch.zeros(0)
-                pred_cls        = torch.zeros(0, dtype=torch.long)
 
-            gt_b = gt_boxes[b].cpu()
-            gl_b = gt_labels[b].cpu()
+    dst.symlink_to(src)
+    print(f"Symlinked  Data/labels  →  {src}")
 
-            if gl_b.numel() > 0:
-                map_metric.update(pred_boxes_xyxy, pred_scores, pred_cls,
-                                   gt_b, gl_b)
 
-    metrics   = {k: m.avg for k, m in meters.items()}
-    map_result = map_metric.compute()
-    metrics["mAP"] = map_result["mAP"]
+def _build_split_files(cfg: Config) -> tuple:
+    """Shuffle all paired (image, label) IDs and write train.txt / val.txt."""
+    images_dir = Path(cfg.images_dir)
+    labels_dir = Path("Data/labels")
 
-    for k, v in metrics.items():
-        writer.add_scalar(f"val/{k}", v, epoch)
-
-    logger.info(
-        f"[Val]   Epoch {epoch:3d} | "
-        f"total={metrics['loss_total']:.4f}  "
-        f"cls={metrics['loss_cls']:.4f}  "
-        f"bbox={metrics['loss_bbox']:.4f}  "
-        f"giou={metrics['loss_giou']:.4f}  "
-        f"obj={metrics['loss_obj']:.4f}  "
-        f"mAP={metrics['mAP']:.4f}"
+    all_images = sorted(
+        images_dir.glob("*.jpg"),
+        key=lambda p: int(p.stem) if p.stem.isdigit() else p.stem,
     )
-    return metrics
+    # Keep only images that have a matching label file
+    all_images = [p for p in all_images if (labels_dir / f"{p.stem}.txt").exists()]
+
+    if not all_images:
+        raise FileNotFoundError(
+            "No matched image-label pairs found. "
+            "Check images_dir and labels_dir in config.py."
+        )
+
+    rng = random.Random(cfg.seed)
+    rng.shuffle(all_images)
+
+    n_val        = max(1, int(len(all_images) * cfg.val_split))
+    val_images   = all_images[:n_val]
+    train_images = all_images[n_val:]
+
+    train_txt = Path("Data/train.txt")
+    val_txt   = Path("Data/val.txt")
+
+    train_txt.write_text("\n".join(str(p.resolve()) for p in train_images))
+    val_txt.write_text(  "\n".join(str(p.resolve()) for p in val_images))
+
+    print(f"Split  →  train: {len(train_images):,}  |  val: {len(val_images):,}")
+    return train_txt, val_txt
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# Main
-# ─────────────────────────────────────────────────────────────────────────────
+def _build_yaml(cfg: Config, train_txt: Path, val_txt: Path) -> Path:
+    data = {
+        "train": str(train_txt.resolve()),
+        "val":   str(val_txt.resolve()),
+        "nc":    cfg.num_classes,
+        "names": cfg.class_names,
+    }
+    yaml_path = Path("ui.yaml")
+    with open(yaml_path, "w") as f:
+        yaml.dump(data, f, default_flow_style=False, allow_unicode=True)
+    print(f"Dataset YAML  →  {yaml_path.resolve()}")
+    return yaml_path
+
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train ViT-DETR UI Detector")
-    parser.add_argument("--resume", type=str, default="",
-                        help="Path to checkpoint to resume from")
+    parser = argparse.ArgumentParser(description="Train YOLOv8l UI Element Detector")
+    parser.add_argument(
+        "--resume", type=str, default="",
+        help="Path to last.pt to resume an interrupted run",
+    )
     args = parser.parse_args()
 
     cfg = Config()
+
+    # ── Resume: Ultralytics re-uses the saved hyperparameters ─────────────────
     if args.resume:
-        cfg.resume_from = args.resume
+        print(f"Resuming from  {args.resume}")
+        model = YOLO(args.resume)
+        model.train(resume=True)
+        return
 
-    set_seed(cfg.seed)
-    logger = get_logger("train", cfg.log_dir)
-    logger.info("Config:\n" + str(cfg))
+    # ── Fresh run ─────────────────────────────────────────────────────────────
+    _ensure_labels_symlink(cfg)
+    train_txt, val_txt = _build_split_files(cfg)
+    yaml_path          = _build_yaml(cfg, train_txt, val_txt)
 
-    # ── Device ───────────────────────────────────────────────────────────
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    logger.info(f"Device: {device}")
-    if device.type == "cuda":
-        logger.info(f"GPU: {torch.cuda.get_device_name(0)}")
+    print(f"Loading pretrained weights: {cfg.model_weights}")
+    model = YOLO(cfg.model_weights)
 
-    # ── Data ─────────────────────────────────────────────────────────────
-    train_loader, val_loader = build_dataloaders(cfg)
+    model.train(
+        data=str(yaml_path),
+        epochs=cfg.epochs,
+        imgsz=cfg.imgsz,
+        batch=cfg.batch_size,
+        workers=cfg.workers,
 
-    # ── Model ────────────────────────────────────────────────────────────
-    model = UIElementDetector(cfg).to(device)
+        # Optimizer
+        lr0=cfg.lr0,
+        lrf=cfg.lrf,
+        momentum=cfg.momentum,
+        weight_decay=cfg.weight_decay,
+        warmup_epochs=cfg.warmup_epochs,
+        warmup_momentum=cfg.warmup_momentum,
 
-    if cfg.use_pretrained:
-        load_pretrained_backbone(model, cfg.pretrained_model_name, logger)
+        # Augmentation
+        rect=cfg.rect,
+        mosaic=cfg.mosaic,
+        flipud=cfg.flipud,
+        fliplr=cfg.fliplr,
+        degrees=cfg.degrees,
+        translate=cfg.translate,
+        scale=cfg.scale,
+        shear=cfg.shear,
+        perspective=cfg.perspective,
+        hsv_h=cfg.hsv_h,
+        hsv_s=cfg.hsv_s,
+        hsv_v=cfg.hsv_v,
+        copy_paste=cfg.copy_paste,
 
-    n_params = sum(p.numel() for p in model.parameters())
-    logger.info(f"Parameters: {n_params:,}")
+        # Hardware
+        device=0,
+        amp=True,
 
-    # ── Loss / optimiser / scheduler ─────────────────────────────────────
-    criterion = UIDetectionLoss(cfg).to(device)
-    optimizer, scheduler = build_optimizer_and_scheduler(model, cfg)
-    scaler = GradScaler(enabled=(device.type == "cuda"))
-
-    # ── TensorBoard ──────────────────────────────────────────────────────
-    writer = SummaryWriter(log_dir=cfg.log_dir)
-
-    # ── Early stopping ───────────────────────────────────────────────────
-    early_stop = EarlyStopping(patience=cfg.early_stopping_patience,
-                                delta=cfg.early_stopping_delta,
-                                mode="min")
-
-    # ── Resume ───────────────────────────────────────────────────────────
-    start_epoch = 1
-    best_val_loss = float("inf")
-
-    if cfg.resume_from and os.path.exists(cfg.resume_from):
-        ckpt = load_checkpoint(cfg.resume_from, model, optimizer, scheduler,
-                                str(device))
-        start_epoch   = ckpt.get("epoch", 0) + 1
-        best_val_loss = ckpt.get("best_val_loss", float("inf"))
-        logger.info(f"Resumed from epoch {start_epoch - 1}")
-
-    # ── Training loop ────────────────────────────────────────────────────
-    logger.info(f"Starting training: epochs {start_epoch}–{cfg.epochs}")
-
-    for epoch in range(start_epoch, cfg.epochs + 1):
-        train_metrics = train_one_epoch(
-            model, train_loader, criterion, optimizer,
-            scaler, device, cfg, epoch, writer, logger,
-        )
-        scheduler.step()
-
-        val_metrics = evaluate(
-            model, val_loader, criterion,
-            device, cfg, epoch, writer, logger,
-        )
-
-        val_loss = val_metrics["loss_total"]
-
-        # ── Save checkpoint ───────────────────────────────────────────
-        is_best = val_loss < best_val_loss
-        if is_best:
-            best_val_loss = val_loss
-
-        state = {
-            "epoch":         epoch,
-            "model":         model.state_dict(),
-            "optimizer":     optimizer.state_dict(),
-            "scheduler":     scheduler.state_dict(),
-            "val_loss":      val_loss,
-            "best_val_loss": best_val_loss,
-            "mAP":           val_metrics["mAP"],
-            "cfg":           cfg,
-        }
-
-        if epoch % cfg.save_every_n_epochs == 0:
-            path = save_checkpoint(state, cfg.checkpoint_dir,
-                                   f"checkpoint_epoch_{epoch:04d}.pth")
-            logger.info(f"Checkpoint saved → {path}")
-
-        if is_best:
-            path = save_checkpoint(state, cfg.checkpoint_dir, "best_model.pth")
-            logger.info(f"Best model saved (val_loss={val_loss:.4f}) → {path}")
-
-        # ── Early stopping ─────────────────────────────────────────────
-        if early_stop.step(val_loss):
-            logger.info(
-                f"Early stopping triggered after epoch {epoch} "
-                f"(best val_loss={best_val_loss:.4f})"
-            )
-            break
-
-    writer.close()
-    logger.info("Training complete.")
+        # Logging / checkpointing
+        project=cfg.project,
+        name=cfg.name,
+        save_period=cfg.save_period,
+        val=True,
+        plots=True,
+    )
 
 
 if __name__ == "__main__":
